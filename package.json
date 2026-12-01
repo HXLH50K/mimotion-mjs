@@ -1,0 +1,17 @@
+{
+  "name": "mimotion-mjs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers Free scheduled step sync (pure ES modules)",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs probe/probe.test.mjs",
+    "test:worker": "node --test test/worker.test.mjs",
+    "test:probe": "node --test probe/probe.test.mjs",
+    "db:init": "npx wrangler d1 execute mimotion-run --remote --file=./schema.sql",
+    "deploy": "npx wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

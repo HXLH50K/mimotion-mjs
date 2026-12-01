@@ -1,0 +1,204 @@
+# mimotion-mjs
+
+基于 **Cloudflare Workers Free + D1** 的纯 JavaScript（ES Modules）定时步数同步项目，零第三方运行时依赖，无需服务器、无需域名、无需绑卡、不依赖 GitHub Actions。
+
+## 特性与设计
+
+- **纯免费运行**：仅使用 Cloudflare Workers Free（1 个 Worker、1 个 Cron Trigger、1 个 D1 数据库、Worker Secrets），无需升级付费计划。
+- **抗延迟与防重机制**：
+  - Cron 每 10 分钟唤醒一次（`*/10 * * * *`）。
+  - 对应北京时间每日 6 个业务档位：`09:37`、`11:37`、`13:37`、`14:37`、`16:37`、`22:37`。
+  - 每次唤醒检查过去 3 小时内尚未执行的档位，按最早优先领取并执行 1 档，通过 D1 主键原子去重，重复触发不会重复提交；历史记录保留 30 天自动清理。
+  - 步数按当前北京时间占全天（截至 22:00）的比例在 `MIN_STEP` ~ `MAX_STEP` 间随机递增。
+- **默认无公网入口**：
+  - 代码仅导出 `scheduled` 处理器，不暴露 HTTP `fetch` 接口。
+  - `wrangler.jsonc` 默认关闭 `workers_dev` 与 `preview_urls`，外部网络无法直接访问或触发。
+- **密钥隔离**：账号密码仅保存在 Cloudflare Worker Secrets（`CONFIG`），登录令牌经 `AES_KEY`（AES-128-CBC + 随机 IV）加密后缓存在 D1，日志与 `runs` 表仅保留脱敏用户名。
+
+## 目录结构
+
+```text
+mimotion-mjs/
+├── src/
+│   ├── entry.mjs           # Worker 入口
+│   ├── worker.mjs          # 定时调度、D1 去重、令牌缓存与主流程
+│   ├── zepp.mjs            # 登录鉴权、绑定设备查询、北京时间与模板替换
+│   ├── crypto.mjs          # Web Crypto AES-CBC 加解密与表单编码
+│   └── band-template.mjs   # 步数上报模板常量
+├── test/
+│   └── worker.test.mjs     # 本地单元测试（纯 Node.js，无需安装依赖）
+├── probe/                  # （可选）纯计时探针，用于单独观察 CF Cron 稳定性
+├── schema.sql              # D1 建表语句（runs、token_store）
+├── wrangler.jsonc          # Wrangler 部署配置模板
+└── package.json
+```
+
+## 前置准备
+
+1. 一个 **Cloudflare 免费账号**（注册后在控制台选择 **Workers Free** 计划即可，不需要绑定信用卡）。
+2. 本地已安装 **Node.js 22.5+**（内置 `node:test`、`node:sqlite` 与 `npx`）。
+3. 已有 Zepp Life（原小米运动）账号密码。
+
+可先在本地运行单元测试验证代码环境：
+
+```bash
+npm test
+```
+
+## Cloudflare 部署教程（推荐：Wrangler CLI）
+
+以下命令均在项目根目录 `mimotion-mjs/` 下执行。
+
+### 1. 登录 Cloudflare
+
+```bash
+npx wrangler login
+```
+
+浏览器会打开授权页面，确认授权即可。
+
+### 2. 创建 D1 数据库并填写 `database_id`
+
+```bash
+npx wrangler d1 create mimotion-run
+```
+
+命令会输出类似下面的配置片段：
+
+```json
+{
+  "binding": "DB",
+  "database_name": "mimotion-run",
+  "database_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+}
+```
+
+打开 [wrangler.jsonc](./wrangler.jsonc)，将 `REPLACE_WITH_YOUR_D1_DATABASE_ID` 替换成上一步生成的真实 `database_id`。
+
+### 3. 初始化远程 D1 表结构
+
+```bash
+npx wrangler d1 execute mimotion-run --remote --file=./schema.sql
+```
+
+### 4. 部署 Worker
+
+```bash
+npx wrangler deploy
+```
+
+部署完成后，`wrangler.jsonc` 中的配置会自动生效：
+- 绑定 D1 数据库为 `DB`
+- 注册 Cron Trigger `*/10 * * * *`
+- 关闭 `workers.dev` 与 Preview URLs
+
+### 5. 配置 Worker Secrets
+
+本项目需要配置 2 个 Secret（均加密存储于 Cloudflare，不会写入代码仓库或 D1 明文）：
+
+#### 5.1 必填：`CONFIG`
+
+```bash
+npx wrangler secret put CONFIG
+```
+
+在交互提示中输入**单行 JSON**：
+
+```json
+{"USER":"your_email_or_phone","PWD":"your_password","MIN_STEP":"18000","MAX_STEP":"25000"}
+```
+
+字段说明：
+- `USER`：Zepp Life 账号（邮箱或手机号；中国大陆手机号可写 11 位数字或 `+86...`）。多账号用 `#` 分隔，例如 `"13800138000#a@example.com"`。
+- `PWD`：对应密码，多账号同样用 `#` 分隔，数量必须与 `USER` 一致。
+- `MIN_STEP` / `MAX_STEP`：可选，全天目标步数下限与上限，默认 `18000` 和 `25000`。
+
+#### 5.2 推荐：`AES_KEY`（严格 16 个 ASCII 字符）
+
+用于加密缓存登录态到 D1 `token_store`，避免每次执行都重新走账号密码登录（也能降低单次 CPU 消耗）。如果不配置或长度不是 16 字节，程序仍可运行，但每次都会重新登录。
+
+生成随机 16 字符密钥：
+
+- **PowerShell**：
+  ```powershell
+  -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 16 | ForEach-Object { [char]$_ })
+  ```
+- **macOS / Linux**：
+  ```bash
+  openssl rand -hex 8
+  ```
+
+写入 Secret：
+
+```bash
+npx wrangler secret put AES_KEY
+```
+
+### 6. 验证运行结果
+
+新创建的 Cron Trigger 最多可能需要约 **15 分钟** 才会在 Cloudflare 边缘生效。
+
+#### 查看 D1 执行记录
+
+```bash
+npx wrangler d1 execute mimotion-run --remote --command "SELECT datetime(planned_ms/1000,'unixepoch','+8 hours') AS slot_bj, datetime(claimed_ms/1000,'unixepoch','+8 hours') AS run_bj, finished_ms - claimed_ms AS wall_ms, status, detail FROM runs ORDER BY planned_ms DESC LIMIT 10;"
+```
+
+看到 `status` 为 `ok` 且 `detail` 中包含 `[success]` 即表示提交成功。
+
+#### 本地模拟定时触发（可选，不写入远程 D1）
+
+如需在本地用真实或测试配置模拟一次 Cron 触发：
+
+1. 在项目根目录新建 `.dev.vars`（已被 `.gitignore` 忽略，切勿提交）：
+   ```dotenv
+   CONFIG={"USER":"your_account","PWD":"your_password","MIN_STEP":"18000","MAX_STEP":"25000"}
+   AES_KEY=0123456789abcdef
+   ```
+2. 初始化本地模拟 D1：
+   ```bash
+   npx wrangler d1 execute mimotion-run --local --file=./schema.sql
+   ```
+3. 启动本地调试并手动触发一次 `scheduled`：
+   ```bash
+   npx wrangler dev --test-scheduled
+   ```
+   另开一个终端请求：
+   ```bash
+   curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"
+   ```
+   注意：仅在当前北京时间处于 6 个业务档位之后的 3 小时窗口内时才会领取执行。
+
+## 纯控制台手动部署（不使用 Wrangler）
+
+如果不想在本机运行 CLI，也可全部在 Cloudflare Dashboard 完成：
+
+1. 进入 **Storage & Databases → D1**，新建数据库 `mimotion-run`，在 Console 中执行 [schema.sql](./schema.sql) 建表。
+2. 进入 **Workers & Pages → Create → Worker**，创建名为 `mimotion-run` 的 Worker。
+3. 将 `src/` 目录下的 5 个 `.mjs` 文件上传至该 Worker，入口模块设为 `entry.mjs`。
+4. 在 Worker 的 **Settings → Bindings** 中：
+   - 添加 D1 Binding：变量名 `DB`，指向 `mimotion-run`。
+   - 添加两个 **Secret**（类型选 Secret，不是纯文本环境变量）：`CONFIG` 和 `AES_KEY`。
+5. 在 **Settings → Domains & Routes** 中关闭 `workers.dev` 与 Preview URLs。
+6. 在 **Settings → Trigger Events → Cron Triggers** 中添加 `*/10 * * * *`。
+
+## 日常运维
+
+- **修改步数或账号**：重新执行 `npx wrangler secret put CONFIG` 覆盖即可，无需重部署代码。
+- **重置登录态缓存**（如更换 `AES_KEY` 或排查登录异常）：
+  ```bash
+  npx wrangler d1 execute mimotion-run --remote --command "DELETE FROM token_store;"
+  ```
+- **停用定时任务**：在 Cloudflare Dashboard 删除该 Worker 的 Cron Trigger，或清空 `wrangler.jsonc` 的 `crons` 后重新 `npx wrangler deploy`。
+- **查看实时日志 / CPU 耗时**：在 Cloudflare Dashboard → Workers → `mimotion-run` → **Observability** 查看每次 Cron 的 `cpuTimeMs` 与 `outcome`。
+
+## 可选：Cron 计时探针
+
+如果想在写入任何账号密钥前先空跑观察 Cloudflare Cron 在自己账号上的触发准点率，可部署 [probe/](./probe) 目录下的独立探针，详见 [probe/README.md](./probe/README.md)。
+
+## 注意事项与额度说明
+
+- **Workers Free 限制**：每日 100,000 次请求（本项目每天仅 144 次 Cron 检查）、每账号最多 5 个 Cron Triggers、单次调用 **10 ms CPU 上限**（等待网络 I/O 不计入 CPU）。
+- **账号数量建议**：实测单账号带首次登录约消耗 6–8 ms CPU，命中令牌缓存时更低。因免费版 CPU 上限为 10 ms，建议单个 Worker 仅配置 1–2 个账号；账号较多时可拆分多个 Worker。
+- **不要开启公网路由**：本 Worker 不需要对外提供 HTTP 服务，请保持 `workers_dev: false` 和 `preview_urls: false`。
+- **切勿提交敏感信息**：不要将真实的 `CONFIG`、`AES_KEY`、`.dev.vars` 或个人 `database_id` 提交到公开仓库。
