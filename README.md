@@ -2,6 +2,8 @@
 
 基于 **Cloudflare Workers Free + D1** 的纯 JavaScript（ES Modules）定时步数同步项目，零第三方运行时依赖，无需服务器、无需域名、无需绑卡、不依赖 GitHub Actions。
 
+> 本项目基于上游项目 [TonyJiangWJ/mimotion](https://github.com/TonyJiangWJ/mimotion) 移植为纯 JavaScript（ES Modules）并适配 Cloudflare Workers Free + D1 运行环境，不包含原 Python 代码与 GitHub Actions 工作流。
+
 ## 特性与设计
 
 - **纯免费运行**：仅使用 Cloudflare Workers Free（1 个 Worker、1 个 Cron Trigger、1 个 D1 数据库、Worker Secrets），无需升级付费计划。
