@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { BAND_TEMPLATE } from "../src/band-template.mjs";
 import { decryptPrefixed, encryptFixed, encryptPrefixed, formEncode, HM_AES_IV, HM_AES_KEY } from "../src/crypto.mjs";
-import worker, { dueSlot, dueSlots, maskUser, runAccounts } from "../src/worker.mjs";
+import worker, { DEFAULT_CRON_HOURS, dueSlot, dueSlots, maskUser, parseCronHours, randomMinute, resolveCronHours, runAccounts, runScheduled } from "../src/worker.mjs";
 import { applyBandTemplate, getUserDeviceId, stepRange } from "../src/zepp.mjs";
 
 const schemaSql = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -66,11 +66,36 @@ test("step template, Beijing ranges, slots, and masking behave as expected", () 
   assert.equal(out.includes("DA932FFFFE8816E7"), false);
 
   assert.deepEqual(stepRange(Date.parse("2026-11-30T22:37:00+08:00")), [18000, 25000]);
-  assert.equal(dueSlot(Date.parse("2026-11-30T09:40:00+08:00")), Date.parse("2026-11-30T09:37:00+08:00"));
-  assert.equal(dueSlot(Date.parse("2026-11-30T09:36:00+08:00")), null);
-  assert.deepEqual(dueSlots(Date.parse("2026-11-30T11:40:00+08:00")), [
-    Date.parse("2026-11-30T09:37:00+08:00"),
-    Date.parse("2026-11-30T11:37:00+08:00"),
+  assert.deepEqual(parseCronHours(undefined), DEFAULT_CRON_HOURS);
+  assert.deepEqual(parseCronHours(""), DEFAULT_CRON_HOURS);
+  assert.deepEqual(parseCronHours(" 14, 1, 5, 1 "), [1, 5, 14]);
+  assert.throws(() => parseCronHours("24"), /CRON_HOURS/);
+  assert.throws(() => parseCronHours("-1"), /CRON_HOURS/);
+  assert.throws(() => parseCronHours("1,abc"), /CRON_HOURS/);
+  assert.throws(() => parseCronHours("1,,2"), /CRON_HOURS/);
+  assert.deepEqual(resolveCronHours({ CRON_HOURS: "3,1", CONFIG: JSON.stringify({ CRON_HOURS: "8" }) }), [1, 3]);
+  assert.deepEqual(resolveCronHours({ CONFIG: JSON.stringify({ CRON_HOURS: "8,6" }) }), [6, 8]);
+  assert.deepEqual(resolveCronHours({}), DEFAULT_CRON_HOURS);
+
+  for (let i = 0; i < 100; i++) {
+    const m = randomMinute();
+    assert.equal(Number.isInteger(m) && m >= 0 && m <= 58, true);
+  }
+
+  assert.deepEqual(dueSlot(Date.parse("2026-11-30T09:40:00+08:00"), [1, 3], 37), {
+    slotHour: Date.parse("2026-11-30T09:00:00+08:00"),
+    planned: Date.parse("2026-11-30T09:37:00+08:00"),
+  });
+  assert.equal(dueSlot(Date.parse("2026-11-30T09:36:00+08:00"), [1, 3], 37), null);
+  assert.deepEqual(dueSlots(Date.parse("2026-11-30T11:40:00+08:00"), [1, 3], 37), [
+    {
+      slotHour: Date.parse("2026-11-30T09:00:00+08:00"),
+      planned: Date.parse("2026-11-30T09:37:00+08:00"),
+    },
+    {
+      slotHour: Date.parse("2026-11-30T11:00:00+08:00"),
+      planned: Date.parse("2026-11-30T11:37:00+08:00"),
+    },
   ]);
   assert.equal(maskUser("user@example.com"), "use****.com");
   assert.equal(maskUser("123456"), "12***56");
@@ -136,13 +161,12 @@ test("runAccounts validates config, submits raw data_json, caches tokens, and re
   conn.close();
 });
 
-test("scheduled handler skips missing config, claims subsequent slots promptly, and deduplicates", async () => {
+test("scheduled handler respects custom CRON_HOURS, rolls random minutes after success, and deduplicates per hour", async () => {
   const { conn, db } = makeDb();
-  const realNow = Date.now;
-  const realFetch = globalThis.fetch;
+  let shouldFailPost = false;
   let fetchCalls = 0;
 
-  globalThis.fetch = async (url) => {
+  const mockFetch = async (url) => {
     fetchCalls++;
     if (url.includes("/v2/registrations/tokens")) {
       return new Response(null, { status: 303, headers: { Location: "https://example.com/?access=acc" } });
@@ -151,37 +175,84 @@ test("scheduled handler skips missing config, claims subsequent slots promptly, 
       return Response.json({ result: "ok", token_info: { login_token: "lt", app_token: "at", user_id: "uid" } });
     }
     if (url.includes("/v1/device/binds.json")) return Response.json({ items: [] });
-    if (url.includes("/v1/data/band_data.json")) return Response.json({ message: "success" });
+    if (url.includes("/v1/data/band_data.json")) {
+      return Response.json({ message: shouldFailPost ? "server busy" : "success" });
+    }
     throw new Error(`Unexpected URL: ${url}`);
   };
 
   try {
-    // Missing CONFIG should not claim any slot.
-    Date.now = () => Date.parse("2026-11-30T09:40:00+08:00");
-    await worker.scheduled({}, { DB: db });
+    // Missing CONFIG should neither initialize cron_state nor claim any slot.
+    await runScheduled({ DB: db }, { now: Date.parse("2026-11-30T09:40:00+08:00"), rollMinute: () => 14, fetchImpl: mockFetch });
+    assert.equal(conn.prepare("SELECT COUNT(*) AS n FROM runs").get().n, 0);
+    assert.equal(conn.prepare("SELECT COUNT(*) AS n FROM cron_state").get().n, 0);
+
+    const env = {
+      CONFIG: JSON.stringify({ USER: "demo@example.com", PWD: "secret" }),
+      CRON_HOURS: "1,3,5", // Beijing 09, 11, 13
+      DB: db,
+    };
+
+    const rolled = [14, 58, 7];
+    const rollMinute = () => rolled.shift();
+
+    // 09:13 initializes minute=14, not yet due.
+    const early = await runScheduled(env, { now: Date.parse("2026-11-30T09:13:00+08:00"), rollMinute, fetchImpl: mockFetch });
+    assert.equal(early, null);
+    assert.equal(conn.prepare("SELECT minute FROM cron_state WHERE id = 1").get().minute, 14);
     assert.equal(conn.prepare("SELECT COUNT(*) AS n FROM runs").get().n, 0);
 
-    const env = { CONFIG: JSON.stringify({ USER: "demo@example.com", PWD: "secret" }), DB: db };
+    // 09:14 claims the 09:00 hour slot, succeeds, and rolls next minute to 58.
+    const first = await runScheduled(env, { now: Date.parse("2026-11-30T09:14:00+08:00"), rollMinute, fetchImpl: mockFetch });
+    assert.equal(first.status, "ok");
+    assert.equal(first.minute, 14);
+    assert.equal(first.nextMinute, 58);
+    assert.equal(conn.prepare("SELECT minute FROM cron_state WHERE id = 1").get().minute, 58);
 
-    // 09:40 claims 09:37 slot.
-    await worker.scheduled({}, env);
-    // Repeat at 09:50 does nothing.
-    Date.now = () => Date.parse("2026-11-30T09:50:00+08:00");
-    await worker.scheduled({}, env);
+    // 09:58 is in the same hour as the already-completed 09:00 slot -> must NOT double-run.
+    const sameHour = await runScheduled(env, { now: Date.parse("2026-11-30T09:58:00+08:00"), rollMinute, fetchImpl: mockFetch });
+    assert.equal(sameHour, null);
     assert.equal(conn.prepare("SELECT COUNT(*) AS n FROM runs").get().n, 1);
 
-    // 11:40 still sees 09:37 in the 3h window, skips it, and immediately claims 11:37.
-    Date.now = () => Date.parse("2026-11-30T11:40:00+08:00");
-    await worker.scheduled({}, env);
-    const rows = conn.prepare("SELECT planned_ms, status FROM runs ORDER BY planned_ms").all().map((row) => ({ ...row }));
+    // 11:57 is before the new rolled minute 58 -> not due yet.
+    const beforeSecond = await runScheduled(env, { now: Date.parse("2026-11-30T11:57:00+08:00"), rollMinute, fetchImpl: mockFetch });
+    assert.equal(beforeSecond, null);
+
+    // 11:58 claims the 11:00 hour slot, succeeds, and rolls next minute to 7.
+    const second = await runScheduled(env, { now: Date.parse("2026-11-30T11:58:00+08:00"), rollMinute, fetchImpl: mockFetch });
+    assert.equal(second.status, "ok");
+    assert.equal(second.minute, 58);
+    assert.equal(second.nextMinute, 7);
+    assert.equal(conn.prepare("SELECT minute FROM cron_state WHERE id = 1").get().minute, 7);
+
+    // 13:07 fails -> recorded as partial and does NOT re-roll cron_state.minute.
+    shouldFailPost = true;
+    const third = await runScheduled(env, { now: Date.parse("2026-11-30T13:07:00+08:00"), rollMinute: () => 42, fetchImpl: mockFetch });
+    assert.equal(third.status, "partial");
+    assert.equal(third.nextMinute, null);
+    assert.equal(conn.prepare("SELECT minute FROM cron_state WHERE id = 1").get().minute, 7);
+
+    const rows = conn.prepare("SELECT slot_hour_ms, planned_ms, status FROM runs ORDER BY slot_hour_ms").all().map((row) => ({ ...row }));
     assert.deepEqual(rows, [
-      { planned_ms: Date.parse("2026-11-30T09:37:00+08:00"), status: "ok" },
-      { planned_ms: Date.parse("2026-11-30T11:37:00+08:00"), status: "ok" },
+      {
+        slot_hour_ms: Date.parse("2026-11-30T09:00:00+08:00"),
+        planned_ms: Date.parse("2026-11-30T09:14:00+08:00"),
+        status: "ok",
+      },
+      {
+        slot_hour_ms: Date.parse("2026-11-30T11:00:00+08:00"),
+        planned_ms: Date.parse("2026-11-30T11:58:00+08:00"),
+        status: "ok",
+      },
+      {
+        slot_hour_ms: Date.parse("2026-11-30T13:00:00+08:00"),
+        planned_ms: Date.parse("2026-11-30T13:07:00+08:00"),
+        status: "partial",
+      },
     ]);
     assert.equal(fetchCalls > 0, true);
+    assert.equal(typeof worker.scheduled, "function");
   } finally {
-    Date.now = realNow;
-    globalThis.fetch = realFetch;
     conn.close();
   }
 });

@@ -3,24 +3,61 @@ import { base64ToBytes, bytesToBase64, decryptPrefixed, encryptPrefixed } from "
 import { applyBandTemplate, beijingParts, getUserDeviceId, grantLoginTokens, loginAccessToken, normalizeUser, stepRange } from "./zepp.mjs";
 
 const HOUR = 3_600_000;
+const MINUTE = 60_000;
 const DAY = 24 * HOUR;
-const UTC_HOURS = [1, 3, 5, 6, 8, 14];
+export const DEFAULT_CRON_HOURS = [0, 2, 4, 6, 8, 14];
 const encoder = new TextEncoder();
 
-export function dueSlots(observed) {
+export function parseCronHours(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return [...DEFAULT_CRON_HOURS];
+  const tokens = String(raw).split(",").map((part) => part.trim());
+  if (!tokens.length || tokens.some((token) => !/^\d+$/.test(token))) {
+    throw new Error("CRON_HOURS 格式无效，请填写逗号分隔的 0-23 UTC 小时，例如 0,2,4,6,8,14");
+  }
+  const hours = tokens.map((token) => Number(token));
+  if (hours.some((hour) => hour < 0 || hour > 23)) {
+    throw new Error("CRON_HOURS 格式无效，请填写逗号分隔的 0-23 UTC 小时，例如 0,2,4,6,8,14");
+  }
+  return [...new Set(hours)].sort((a, b) => a - b);
+}
+
+export function resolveCronHours(env) {
+  if (env.CRON_HOURS !== undefined && env.CRON_HOURS !== null && String(env.CRON_HOURS).trim() !== "") {
+    return parseCronHours(env.CRON_HOURS);
+  }
+  if (env.CONFIG) {
+    try {
+      const config = JSON.parse(env.CONFIG);
+      if (config.CRON_HOURS !== undefined && config.CRON_HOURS !== null && String(config.CRON_HOURS).trim() !== "") {
+        return parseCronHours(config.CRON_HOURS);
+      }
+    } catch {
+      // CONFIG format errors are surfaced by runAccounts when a slot executes.
+    }
+  }
+  return [...DEFAULT_CRON_HOURS];
+}
+
+// Matches upstream cron_convert.sh: $((RANDOM % 59)) -> integer in [0, 58].
+export function randomMinute() {
+  return Math.floor(Math.random() * 59);
+}
+
+export function dueSlots(observed, hours = DEFAULT_CRON_HOURS, minute = 0) {
   const day = Math.floor(observed / DAY) * DAY;
   const slots = [];
   for (const midnight of [day - DAY, day]) {
-    for (const hour of UTC_HOURS) {
-      const slot = midnight + hour * HOUR + 37 * 60_000;
-      if (slot <= observed && observed - slot <= 3 * HOUR) slots.push(slot);
+    for (const hour of hours) {
+      const slotHour = midnight + hour * HOUR;
+      const planned = slotHour + minute * MINUTE;
+      if (planned <= observed && observed - planned <= 3 * HOUR) slots.push({ slotHour, planned });
     }
   }
-  return slots.sort((a, b) => a - b);
+  return slots.sort((a, b) => a.planned - b.planned);
 }
 
-export function dueSlot(observed) {
-  return dueSlots(observed)[0] ?? null;
+export function dueSlot(observed, hours = DEFAULT_CRON_HOURS, minute = 0) {
+  return dueSlots(observed, hours, minute)[0] ?? null;
 }
 
 export function maskUser(user) {
@@ -60,7 +97,7 @@ async function postSteps(template, appToken, userId, step, deviceId, today, fetc
   return [data.message === "success", data.message || "unknown"];
 }
 
-export async function runAccounts(env, fetchImpl = fetch) {
+export async function runAccounts(env, fetchImpl = fetch, now = Date.now()) {
   const config = JSON.parse(env.CONFIG);
   const users = String(config.USER || "").split("#");
   const passwords = String(config.PWD || "").split("#");
@@ -68,7 +105,6 @@ export async function runAccounts(env, fetchImpl = fetch) {
   const key = encoder.encode(env.AES_KEY || "");
   const canStore = key.length === 16;
   const tokens = canStore ? await loadTokens(env.DB, key) : {};
-  const now = Date.now();
   const [minStep, maxStep] = stepRange(now, Number(config.MIN_STEP || 18000), Number(config.MAX_STEP || 25000));
   const results = [];
   for (const [index, rawUser] of users.entries()) {
@@ -118,29 +154,76 @@ export async function runAccounts(env, fetchImpl = fetch) {
   return { total: users.length, success, failed: users.length - success, results };
 }
 
+async function loadOrInitMinute(db, observed, rollMinute) {
+  const row = await db.prepare("SELECT minute FROM cron_state WHERE id = 1").first();
+  if (row && Number.isInteger(row.minute) && row.minute >= 0 && row.minute <= 58) return row.minute;
+  const initial = rollMinute();
+  await db.prepare("INSERT INTO cron_state (id, minute, updated_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO NOTHING")
+    .bind(initial, observed)
+    .run();
+  const saved = await db.prepare("SELECT minute FROM cron_state WHERE id = 1").first();
+  return saved ? saved.minute : initial;
+}
+
+async function saveMinute(db, minute, updated) {
+  await db.prepare("INSERT INTO cron_state (id, minute, updated_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET minute = excluded.minute, updated_ms = excluded.updated_ms")
+    .bind(minute, updated)
+    .run();
+}
+
+export async function runScheduled(env, { now = Date.now(), rollMinute = randomMinute, fetchImpl = fetch } = {}) {
+  if (!env.CONFIG) return null;
+  const hours = resolveCronHours(env);
+  const minute = await loadOrInitMinute(env.DB, now, rollMinute);
+  const candidates = dueSlots(now, hours, minute);
+  if (!candidates.length) return null;
+
+  const placeholders = candidates.map(() => "?").join(", ");
+  const existing = await env.DB.prepare(`SELECT slot_hour_ms FROM runs WHERE slot_hour_ms IN (${placeholders})`)
+    .bind(...candidates.map((item) => item.slotHour))
+    .all();
+  const recorded = new Set((existing.results || []).map((row) => row.slot_hour_ms));
+
+  let chosen = null;
+  for (const candidate of candidates) {
+    if (recorded.has(candidate.slotHour)) continue;
+    const claim = await env.DB.prepare(
+      "INSERT INTO runs (slot_hour_ms, planned_ms, claimed_ms, status) VALUES (?, ?, ?, 'running') ON CONFLICT(slot_hour_ms) DO NOTHING"
+    ).bind(candidate.slotHour, candidate.planned, now).run();
+    if (claim.meta.changes === 1) {
+      chosen = candidate;
+      break;
+    }
+  }
+  if (!chosen) return null;
+
+  try {
+    const summary = await runAccounts(env, fetchImpl, now);
+    const finished = Date.now();
+    let nextMinute = null;
+    if (summary.failed === 0) {
+      nextMinute = rollMinute();
+      await saveMinute(env.DB, nextMinute, finished);
+    }
+    const status = summary.failed ? "partial" : "ok";
+    const detail = nextMinute === null ? { ...summary, minute } : { ...summary, minute, next_minute: nextMinute };
+    await env.DB.prepare("UPDATE runs SET finished_ms = ?, status = ?, detail = ? WHERE slot_hour_ms = ?")
+      .bind(finished, status, JSON.stringify(detail), chosen.slotHour)
+      .run();
+    await env.DB.prepare("DELETE FROM runs WHERE slot_hour_ms < ?").bind(now - 30 * DAY).run();
+    return { slot: chosen, status, minute, nextMinute, summary };
+  } catch (error) {
+    const message = String(error).slice(0, 300);
+    await env.DB.prepare("UPDATE runs SET finished_ms = ?, status = 'error', detail = ? WHERE slot_hour_ms = ?")
+      .bind(Date.now(), message, chosen.slotHour)
+      .run();
+    await env.DB.prepare("DELETE FROM runs WHERE slot_hour_ms < ?").bind(now - 30 * DAY).run();
+    return { slot: chosen, status: "error", minute, nextMinute: null, error: message };
+  }
+}
+
 export default {
   async scheduled(event, env) {
-    if (!env.CONFIG) return;
-    const observed = Date.now();
-    let planned = null;
-    for (const slot of dueSlots(observed)) {
-      const claim = await env.DB.prepare("INSERT INTO runs (planned_ms, claimed_ms, status) VALUES (?, ?, 'running') ON CONFLICT(planned_ms) DO NOTHING").bind(slot, observed).run();
-      if (claim.meta.changes === 1) {
-        planned = slot;
-        break;
-      }
-    }
-    if (!planned) return;
-    try {
-      const summary = await runAccounts(env);
-      await env.DB.prepare("UPDATE runs SET finished_ms = ?, status = ?, detail = ? WHERE planned_ms = ?")
-        .bind(Date.now(), summary.failed ? "partial" : "ok", JSON.stringify(summary), planned)
-        .run();
-    } catch (error) {
-      await env.DB.prepare("UPDATE runs SET finished_ms = ?, status = 'error', detail = ? WHERE planned_ms = ?")
-        .bind(Date.now(), String(error).slice(0, 300), planned)
-        .run();
-    }
-    await env.DB.prepare("DELETE FROM runs WHERE planned_ms < ?").bind(observed - 30 * DAY).run();
+    await runScheduled(env);
   },
 };
